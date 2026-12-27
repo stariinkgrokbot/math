@@ -1,0 +1,115 @@
+name: BSD family 387 reproduction
+
+# Manual only. Reproduces the Lean build of openai/math family 387 (BSD)
+# at the pinned commit, in layers via the Actions cache of lean/.lake.
+# No secrets. Read-only token.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Lake target (module) to build"
+        required: true
+        default: "OAI.NumberTheory.EllipticCurve.BSD.MinimalEquation"
+      challenge:
+        description: "Comparator challenge JSON name (empty = skip Comparator)"
+        required: false
+        default: ""
+      cache_tag:
+        description: "Cache layer tag (bump to force a fresh layer)"
+        required: false
+        default: "v1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bsd-repro
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      PINNED_COMMIT: 0364b3e06d1c3b91010358658966a9ae79491f15
+      GLIBC_TUNABLES: "glibc.malloc.mmap_max=0:glibc.malloc.arena_max=1"
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo sysctl -w vm.max_map_count=1048576 || true
+          df -h /
+
+      - name: Checkout pinned commit (lean/ only)
+        uses: actions/checkout@v4
+        with:
+          ref: 0364b3e06d1c3b91010358658966a9ae79491f15
+          sparse-checkout: |
+            lean
+          sparse-checkout-cone-mode: true
+
+      - name: Verify pinned commit and toolchain
+        run: |
+          git rev-parse HEAD
+          cat lean/lean-toolchain
+          du -sh lean
+
+      - name: Install elan + Lean v4.34.1
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.1
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Restore .lake cache layer
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: lean/.lake
+          key: bsd387-0364b3e-${{ inputs.cache_tag }}-${{ github.run_id }}
+          restore-keys: |
+            bsd387-0364b3e-${{ inputs.cache_tag }}-
+            bsd387-0364b3e-
+
+      - name: Fetch dependency caches (Mathlib etc.)
+        working-directory: lean
+        run: |
+          time lake exe cache get || echo "cache get partial/failed, continuing"
+          du -sh .lake 2>/dev/null || true
+          df -h /
+
+      - name: Build target
+        working-directory: lean
+        run: |
+          echo "Target: ${{ inputs.target }}"
+          time lake build "${{ inputs.target }}"
+          echo "BUILD_OK ${{ inputs.target }}"
+          du -sh .lake
+          df -h /
+
+      - name: Comparator
+        if: ${{ inputs.challenge != '' }}
+        working-directory: lean
+        run: |
+          set -e
+          mkdir -p "$HOME/tools" && cd "$HOME/tools"
+          git clone --depth 1 --branch v4.34.0 https://github.com/leanprover/comparator.git
+          git clone --depth 1 --branch v4.34.0 https://github.com/leanprover/lean4export.git
+          git clone --depth 1 https://github.com/Zouuup/landrun.git
+          (cd landrun && go build -o "$HOME/tools/bin/landrun" . ) || \
+            (mkdir -p "$HOME/tools/bin" && cd landrun && go build -o "$HOME/tools/bin/landrun" .)
+          (cd lean4export && lake build)
+          (cd comparator && lake build)
+          export PATH="$HOME/tools/bin:$HOME/tools/lean4export/.lake/build/bin:$HOME/tools/comparator/.lake/build/bin:$PATH"
+          which comparator lean4export landrun
+          cd "$GITHUB_WORKSPACE/lean"
+          time lake env comparator "ComparatorChallenges/${{ inputs.challenge }}.json"
+          echo "COMPARATOR_OK ${{ inputs.challenge }}"
+
+      - name: Save .lake cache layer
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: lean/.lake
+          key: bsd387-0364b3e-${{ inputs.cache_tag }}-${{ github.run_id }}
